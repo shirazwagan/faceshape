@@ -1,0 +1,456 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#0c1a3a">
+<meta name="mobile-web-app-capable" content="yes">
+<title>Face Shape</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body { height:100%; background:#0c1a3a; color:#e8ecf4; overflow:hidden;
+              font-family:-apple-system,"Segoe UI",Roboto,"Noto Sans KR","Malgun Gothic",sans-serif; }
+  #stage { position:fixed; inset:0; display:flex; align-items:center; justify-content:center; }
+  video  { position:absolute; width:100%; height:100%; object-fit:cover;
+           transform:scaleX(-1); }           /* mirror, like a selfie camera */
+  canvas { position:absolute; width:100%; height:100%; }
+
+  #start, #err {
+    position:fixed; inset:0; display:flex; flex-direction:column; gap:18px;
+    align-items:center; justify-content:center; padding:32px; text-align:center;
+    background:linear-gradient(160deg,#0c1a3a,#1c3e78); z-index:20;
+  }
+  #err { display:none; background:#0c1a3a; }
+  h1 { font-size:26px; font-weight:700; }
+  p  { font-size:15px; color:#8fa0bf; line-height:1.6; max-width:340px; }
+  button {
+    background:#ffb43c; color:#1a1204; border:0; border-radius:999px;
+    padding:16px 44px; font-size:17px; font-weight:700; cursor:pointer;
+  }
+  button:active { transform:scale(.97); }
+  #again {
+    position:fixed; left:50%; transform:translateX(-50%); bottom:calc(24px + env(safe-area-inset-bottom));
+    display:none; z-index:10;
+  }
+  #loading { position:fixed; inset:0; display:none; align-items:center;
+             justify-content:center; background:#0c1a3ae0; z-index:15; font-size:16px; }
+  .spin { width:34px; height:34px; border:3px solid #ffb43c40; border-top-color:#ffb43c;
+          border-radius:50%; animation:s 1s linear infinite; margin-right:14px; }
+  @keyframes s { to { transform:rotate(360deg); } }
+</style>
+</head>
+<body>
+
+<div id="stage">
+  <video id="v" playsinline autoplay muted></video>
+  <canvas id="c"></canvas>
+</div>
+
+<button id="again">Measure again</button>
+
+<div id="loading"><div class="spin"></div><span>Loading model…</span></div>
+
+<div id="start">
+  <h1>Face Shape</h1>
+  <p>Put your face inside the square. Hold still and it locks by itself.</p>
+  <button id="go">Start camera</button>
+  <p style="font-size:13px">Everything runs on your phone. No photo is uploaded anywhere.</p>
+</div>
+
+<div id="err"><h1>Camera problem</h1><p id="errmsg"></p></div>
+
+<script type="module">
+import { FaceLandmarker, FilesetResolver }
+  from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18";
+
+/* ==================================================================
+   MESSAGES  —  edit these. Any language works; the browser has fonts
+   for Korean, Chinese and Japanese built in, so there is none of the
+   font trouble the desktop version had.
+   ================================================================== */
+const MESSAGES = {
+  Oval:    "You are great",
+  Round:   "You are lovely",
+  Square:  "精科",
+  Heart:   "You are charming",
+  Diamond: "You are striking",
+  Oblong:  "You are elegant",
+};
+const SHOW_SHAPE_NAME = false;
+const SHOW_PERCENT    = false;
+
+/* ---- tuning (same meaning as the Python constants) ---- */
+const BOX_FRACTION = 0.78;   // box side as a fraction of the short screen edge
+const BOX_FILL_MIN = 0.52;   // face must fill this much of the box height
+const BOX_FILL_MAX = 0.96;
+const BOX_MARGIN   = 0.02;
+const MAX_YAW      = 0.16;
+const MAX_ROLL_DEG = 13;
+const FEATURE_WINDOW = 15;
+const LOCK_AFTER     = 20;
+const SWITCH_MARGIN  = 0.06;
+const SWITCH_FRAMES  = 6;
+
+const C_ALIGN = "#ffb43c", C_GOOD = "#5ac85a", C_LOCK = "#4ee87a", C_BAD = "#f0645a";
+
+/* ================================================================== */
+/*  LANDMARKS  —  identical indices to the Python version              */
+/* ================================================================== */
+const OVAL_L = [10,338,297,332,284,251,389,356,454,323,361,288,397,365,379,378,400,377,152];
+const OVAL_R = [10,109, 67,103, 54, 21,162,127,234, 93,132, 58,172,136,150,149,176,148,152];
+const OVAL_H = [0,.02,.05,.10,.17,.26,.36,.46,.545,.62,.69,.755,.81,.86,.90,.935,.962,.984,1];
+const OVAL_ALL = [...new Set([...OVAL_L, ...OVAL_R])];
+
+const TOP=10, CHIN=152, CHEEK_R=234, CHEEK_L=454,
+      JAW_R=172, JAW_L=397, FORE_R=54, FORE_L=284, NOSE=1;
+
+const SHAPES   = ["Oval","Round","Square","Heart","Diamond","Oblong"];
+const FEATURES = ["LW","JC","FC","JF","CHIN","JAWANG","WPOS"];
+const WEIGHT   = [1.15,1.30,0.85,1.00,1.10,1.25,0.70];
+
+/* ================================================================== */
+/*  GEOMETRY  —  a direct port; same formulas, same results            */
+/* ================================================================== */
+const dist  = (a,b) => Math.hypot(a[0]-b[0], a[1]-b[1]);
+const dot   = (a,b) => a[0]*b[0] + a[1]*b[1];
+
+function angleAt(v,p1,p2){
+  const a=[p1[0]-v[0], p1[1]-v[1]], b=[p2[0]-v[0], p2[1]-v[1]];
+  const na=Math.hypot(...a)||1e-9, nb=Math.hypot(...b)||1e-9;
+  return Math.acos(Math.max(-1, Math.min(1, dot(a,b)/(na*nb)))) * 180/Math.PI;
+}
+function faceFrame(p){
+  const o=p[TOP], c=p[CHIN];
+  let ax=[c[0]-o[0], c[1]-o[1]];
+  const n=Math.hypot(...ax)||1e-9;
+  ax=[ax[0]/n, ax[1]/n];
+  return { axis:ax, perp:[-ax[1], ax[0]] };
+}
+const widthAlong = (p,i,j,perp) =>
+  Math.abs(dot([p[i][0]-p[j][0], p[i][1]-p[j][1]], perp));
+
+function yawRatio(p){
+  const l=dist(p[NOSE],p[CHEEK_L]), r=dist(p[NOSE],p[CHEEK_R]), m=Math.max(l,r);
+  return m<1e-6 ? 1 : Math.abs(l-r)/m;
+}
+function rollDeg(p){
+  const {axis}=faceFrame(p);
+  return Math.atan2(axis[0], axis[1]) * 180/Math.PI;
+}
+function faceBBox(p){
+  let x1=1e9,y1=1e9,x2=-1e9,y2=-1e9;
+  for(const i of OVAL_ALL){
+    x1=Math.min(x1,p[i][0]); y1=Math.min(y1,p[i][1]);
+    x2=Math.max(x2,p[i][0]); y2=Math.max(y2,p[i][1]);
+  }
+  return [x1,y1,x2,y2];
+}
+
+function measure(p){
+  const {axis,perp}=faceFrame(p);
+  const length=Math.abs(dot([p[CHIN][0]-p[TOP][0], p[CHIN][1]-p[TOP][1]], axis));
+  let cheek=widthAlong(p,CHEEK_R,CHEEK_L,perp);
+  let jaw  =widthAlong(p,JAW_R,JAW_L,perp);
+  let fore =widthAlong(p,FORE_R,FORE_L,perp);
+
+  const yaw=yawRatio(p);
+  const corr=1/Math.max(Math.cos(Math.min(yaw,.5)*Math.PI/2*.6), .55);
+  cheek*=corr; jaw*=corr; fore*=corr;
+  cheek=cheek||1e-6; fore=fore||1e-6;
+
+  const widths=OVAL_R.map((r,i)=>widthAlong(p,r,OVAL_L[i],perp));
+  let bi=0; widths.forEach((w,i)=>{ if(w>widths[bi]) bi=i; });
+
+  return {
+    yaw, roll:rollDeg(p),
+    LW:length/cheek, JC:jaw/cheek, FC:fore/cheek, JF:jaw/fore,
+    CHIN:angleAt(p[CHIN],p[JAW_R],p[JAW_L]),
+    JAWANG:0.5*(angleAt(p[172],p[132],p[150]) + angleAt(p[397],p[361],p[379])),
+    WPOS:OVAL_H[bi],
+  };
+}
+
+/* ================================================================== */
+/*  PROTOTYPES  —  derived from reference geometry at load time, so    */
+/*  they can never drift out of sync with measure() above.             */
+/* ================================================================== */
+const PROFILES = {
+  Oval:   [.55,.68,.78,.86,.91,.95,.98,.99,1.00,.97,.92,.84,.74,.62,.49,.37,.26,.15,.04],
+  Round:  [.60,.74,.84,.91,.96,.99,1.00,1.00,.99,.97,.93,.87,.79,.67,.53,.39,.27,.15,.05],
+  Square: [.82,.90,.94,.97,.99,.99,.99,.99,1.00,.99,.98,.96,.93,.86,.74,.57,.40,.22,.07],
+  Heart:  [.78,.90,.96,.99,1.00,.99,.96,.91,.85,.76,.66,.54,.42,.31,.22,.15,.09,.05,.02],
+  Diamond:[.38,.50,.61,.71,.81,.89,.96,1.00,1.00,.96,.89,.79,.67,.54,.42,.31,.21,.12,.04],
+  Oblong: [.72,.84,.90,.94,.97,.99,.99,.99,1.00,.99,.97,.94,.89,.80,.68,.53,.38,.22,.07],
+};
+const ASPECT = { Oval:1.52, Round:1.20, Square:1.30, Heart:1.42, Diamond:1.45, Oblong:1.75 };
+
+function referenceFace(shape, scale=400, cx=320, cy=240){
+  const p=Array.from({length:478},()=>[0,0]);
+  const halfw=scale/(2*ASPECT[shape]), top=cy-scale/2;
+  OVAL_H.forEach((h,i)=>{
+    const y=top+h*scale, x=PROFILES[shape][i]*halfw;
+    p[OVAL_L[i]]=[cx+x,y]; p[OVAL_R[i]]=[cx-x,y];
+  });
+  p[TOP]=[cx,top]; p[CHIN]=[cx,top+scale]; p[NOSE]=[cx,cy];
+  return p;
+}
+
+const PROTOTYPES={}, SIGMA=[];
+for(const s of SHAPES){
+  const m=measure(referenceFace(s));
+  PROTOTYPES[s]=FEATURES.map(f=>m[f]);
+}
+FEATURES.forEach((_,i)=>{
+  const v=SHAPES.map(s=>PROTOTYPES[s][i]);
+  const mu=v.reduce((a,b)=>a+b,0)/v.length;
+  const sd=Math.sqrt(v.reduce((a,b)=>a+(b-mu)**2,0)/v.length);
+  SIGMA.push(Math.max(sd*0.85, 1e-3));
+});
+
+function classify(feats){
+  const raw={};
+  for(const name of SHAPES){
+    let s=0;
+    FEATURES.forEach((f,i)=>{
+      const x = Array.isArray(feats) ? feats[i] : feats[f];
+      s += WEIGHT[i]*((x-PROTOTYPES[name][i])/SIGMA[i])**2;
+    });
+    raw[name]=Math.exp(-0.5*s/FEATURES.length);
+  }
+  const tot=Object.values(raw).reduce((a,b)=>a+b,0)||1e-9;
+  const probs={}; let best=SHAPES[0];
+  for(const k of SHAPES){ probs[k]=raw[k]/tot; if(probs[k]>probs[best]) best=k; }
+  return {best, probs};
+}
+
+/* ================================================================== */
+/*  GUIDE BOX + CONTAINMENT GATE                                       */
+/* ================================================================== */
+function guideBox(w,h){
+  const side=Math.min(w,h)*BOX_FRACTION;
+  return [ (w-side)/2, (h-side)/2*0.86, (w+side)/2, (h-side)/2*0.86+side ];
+}
+
+function checkFit(p, box, m){
+  const [bx1,by1,bx2,by2]=box;
+  const [fx1,fy1,fx2,fy2]=faceBBox(p);
+  const bw=bx2-bx1, bh=by2-by1, fw=fx2-fx1, fh=fy2-fy1;
+
+  const fill=fh/bh;
+  if(fill < BOX_FILL_MIN) return [false,"MOVE CLOSER"];
+  if(fill > BOX_FILL_MAX || fw/bw > BOX_FILL_MAX) return [false,"MOVE BACK"];
+
+  const tx=bw*BOX_MARGIN, ty=bh*BOX_MARGIN;
+  const oL=(bx1-tx)-fx1, oR=fx2-(bx2+tx), oT=(by1-ty)-fy1, oB=fy2-(by2+ty);
+  const worst=Math.max(oL,oR,oT,oB);
+  if(worst>0){
+    if(worst===oL) return [false,"MOVE RIGHT"];
+    if(worst===oR) return [false,"MOVE LEFT"];
+    if(worst===oT) return [false,"MOVE DOWN"];
+    return [false,"MOVE UP"];
+  }
+  if(m.yaw > MAX_YAW)               return [false,"FACE THE CAMERA"];
+  if(Math.abs(m.roll) > MAX_ROLL_DEG) return [false,"STRAIGHTEN YOUR HEAD"];
+  return [true,""];
+}
+
+/* ================================================================== */
+/*  STABILISER  —  rolling median in FEATURE space, then lock          */
+/* ================================================================== */
+class Stabilizer{
+  constructor(){ this.reset(); }
+  reset(){ this.buf=[]; this.current=null; this.probs={};
+           this.chal=null; this.chalN=0; this.good=0; this.locked=false; }
+  miss(){ if(!this.locked) this.good=Math.max(0,this.good-1); }
+  update(m){
+    if(this.locked) return;
+    this.buf.push(FEATURES.map(f=>m[f]));
+    if(this.buf.length>FEATURE_WINDOW) this.buf.shift();
+    this.good++;
+
+    const med=FEATURES.map((_,i)=>{
+      const col=this.buf.map(r=>r[i]).sort((a,b)=>a-b);
+      const h=Math.floor(col.length/2);
+      return col.length%2 ? col[h] : (col[h-1]+col[h])/2;
+    });
+    const {best,probs}=classify(med);
+    this.probs=probs;
+
+    if(this.current===null){ this.current=best; }
+    else if(best!==this.current){
+      const lead=probs[best]-(probs[this.current]||0);
+      if(best===this.chal && lead>=SWITCH_MARGIN){
+        if(++this.chalN>=SWITCH_FRAMES){ this.current=best; this.chal=null; this.chalN=0; }
+      } else { this.chal=best; this.chalN=1; }
+    } else { this.chal=null; this.chalN=0; }
+
+    if(this.good>=LOCK_AFTER && this.buf.length>=Math.min(FEATURE_WINDOW,LOCK_AFTER))
+      this.locked=true;
+  }
+  get progress(){ return Math.min(1, this.good/LOCK_AFTER); }
+}
+
+function bannerText(shape, probs){
+  let msg = MESSAGES[shape] ?? String(shape).toUpperCase();
+  if(SHOW_SHAPE_NAME) msg = `${String(shape).toUpperCase()} — ${msg}`;
+  if(SHOW_PERCENT)    msg = `${msg}  (${Math.round((probs[shape]||0)*100)}%)`;
+  return msg;
+}
+
+/* ================================================================== */
+/*  DRAWING                                                            */
+/* ================================================================== */
+const video=document.getElementById("v"), canvas=document.getElementById("c");
+const ctx=canvas.getContext("2d");
+
+function roundRect(x,y,w,h,r){
+  ctx.beginPath(); ctx.moveTo(x+r,y);
+  ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r);
+  ctx.arcTo(x,y+h,x,y,r);     ctx.arcTo(x,y,x+w,y,r); ctx.closePath();
+}
+
+function render(box, pts, stab, hint, W, H){
+  ctx.clearRect(0,0,W,H);
+  const [x1,y1,x2,y2]=box, side=x2-x1, cx=(x1+x2)/2;
+
+  // dim everything outside the box
+  ctx.fillStyle="rgba(8,14,32,.62)";
+  ctx.beginPath(); ctx.rect(0,0,W,H); roundRect(x1,y1,side,side,26);
+  ctx.fill("evenodd");
+
+  const col = stab.locked ? C_LOCK : (hint ? (pts?C_BAD:C_ALIGN) : (pts?C_GOOD:C_ALIGN));
+
+  // corner brackets
+  const L=side*0.17;
+  ctx.strokeStyle=col; ctx.lineWidth=6; ctx.lineCap="round";
+  [[x1,y1,1,1],[x2,y1,-1,1],[x1,y2,1,-1],[x2,y2,-1,-1]].forEach(([px,py,dx,dy])=>{
+    ctx.beginPath(); ctx.moveTo(px+dx*L,py); ctx.lineTo(px,py); ctx.lineTo(px,py+dy*L); ctx.stroke();
+  });
+
+  // edges: dashed while aligning, solid once locked
+  ctx.lineWidth=2;
+  ctx.setLineDash(stab.locked ? [] : [11,10]);
+  roundRect(x1,y1,side,side,26); ctx.stroke();
+  ctx.setLineDash([]);
+
+  // progress bar
+  if(!stab.locked){
+    const by=y2+18, bw=side;
+    ctx.fillStyle="rgba(255,255,255,.16)"; ctx.fillRect(x1,by,bw,5);
+    ctx.fillStyle=col; ctx.fillRect(x1,by,bw*stab.progress,5);
+  }
+
+  ctx.textAlign="center";
+  if(stab.locked && stab.current){
+    const txt=bannerText(stab.current, stab.probs);
+    ctx.font="700 40px -apple-system,'Segoe UI',Roboto,'Noto Sans KR',sans-serif";
+    const tw=ctx.measureText(txt).width;
+    ctx.fillStyle="rgba(12,26,58,.94)";
+    roundRect(cx-tw/2-26, y2+34, tw+52, 78, 18); ctx.fill();
+    ctx.strokeStyle=col; ctx.lineWidth=2; ctx.stroke();
+    ctx.fillStyle=col; ctx.fillText(txt, cx, y2+86);
+
+    ctx.font="500 15px -apple-system,'Segoe UI',Roboto,sans-serif";
+    ctx.fillStyle="#8fa0bf";
+    ctx.fillText("LOCKED", cx, y2+134);
+  } else {
+    const msg = hint || (pts ? "HOLD STILL" : "PUT YOUR FACE IN THE BOX");
+    ctx.font="700 26px -apple-system,'Segoe UI',Roboto,sans-serif";
+    ctx.fillStyle=col;
+    ctx.fillText(msg, cx, y2+62);
+  }
+}
+
+/* ================================================================== */
+/*  MAIN LOOP                                                          */
+/* ================================================================== */
+let landmarker=null, stab=new Stabilizer(), lastTs=-1;
+
+async function boot(){
+  document.getElementById("loading").style.display="flex";
+  const fileset = await FilesetResolver.forVisionTasks(
+    "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/wasm");
+  landmarker = await FaceLandmarker.createFromOptions(fileset, {
+    baseOptions:{
+      modelAssetPath:"https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+      delegate:"GPU",
+    },
+    runningMode:"VIDEO",
+    numFaces:1,
+  });
+  document.getElementById("loading").style.display="none";
+}
+
+function fail(msg){
+  document.getElementById("start").style.display="none";
+  document.getElementById("loading").style.display="none";
+  document.getElementById("err").style.display="flex";
+  document.getElementById("errmsg").textContent=msg;
+}
+
+async function start(){
+  document.getElementById("start").style.display="none";
+  try{
+    await boot();
+  }catch(e){ return fail("Could not load the face model. Check your internet connection and reload. ("+e.message+")"); }
+
+  let stream;
+  try{
+    stream = await navigator.mediaDevices.getUserMedia({
+      video:{ facingMode:"user", width:{ideal:1280}, height:{ideal:720} }, audio:false });
+  }catch(e){
+    return fail(location.protocol==="https:" || location.hostname==="localhost"
+      ? "Camera permission was refused. Allow camera access in your browser settings and reload."
+      : "The camera needs a secure connection. Open this page over https:// (see the README).");
+  }
+
+  video.srcObject=stream;
+  await video.play();
+  document.getElementById("again").style.display="block";
+  requestAnimationFrame(loop);
+}
+
+function loop(){
+  const W=video.videoWidth, H=video.videoHeight;
+  if(!W){ return requestAnimationFrame(loop); }
+
+  // match canvas to the video's on-screen box so overlay lines up exactly
+  const rect=video.getBoundingClientRect();
+  const scale=Math.max(rect.width/W, rect.height/H);      // object-fit: cover
+  const dw=W*scale, dh=H*scale;
+  canvas.width=rect.width; canvas.height=rect.height;
+  canvas.style.width=rect.width+"px"; canvas.style.height=rect.height+"px";
+  const offX=(rect.width-dw)/2, offY=(rect.height-dh)/2;
+
+  const ts=performance.now();
+  let pts=null;
+  if(ts!==lastTs){
+    lastTs=ts;
+    const res=landmarker.detectForVideo(video, ts);
+    if(res.faceLandmarks && res.faceLandmarks.length){
+      // to canvas space, mirrored to match the flipped video
+      pts=res.faceLandmarks[0].map(l=>[
+        offX + (1-l.x)*dw,
+        offY + l.y*dh,
+      ]);
+    }
+  }
+
+  const box=guideBox(canvas.width, canvas.height);
+  let hint="";
+  if(!pts){ stab.miss(); }
+  else{
+    const m=measure(pts);
+    const [ok,h]=checkFit(pts,box,m);
+    hint=h;
+    if(ok) stab.update(m); else stab.miss();
+  }
+  render(box, pts, stab, hint, canvas.width, canvas.height);
+  requestAnimationFrame(loop);
+}
+
+document.getElementById("go").addEventListener("click", start);
+document.getElementById("again").addEventListener("click", ()=>stab.reset());
+</script>
+</body>
+</html>
